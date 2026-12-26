@@ -1,0 +1,15 @@
+.{
+    .name = .zig_stripe,
+    .version = "0.1.0",
+    .fingerprint = 0xe8a137dd149c1287,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        ".zigversion",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}
