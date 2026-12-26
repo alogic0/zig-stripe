@@ -54,6 +54,10 @@ pub const MetadataEntry = struct {
     value: []const u8,
 };
 
+pub const SubscriptionData = struct {
+    metadata: []const MetadataEntry = &.{},
+};
+
 pub const Recurring = struct {
     interval: []const u8,
     interval_count: ?u32 = null,
@@ -81,11 +85,17 @@ pub const CheckoutSessionRequest = struct {
     cancel_url: []const u8,
     line_items: []const LineItem = &.{},
     payment_method_types: []const []const u8 = &.{},
+    /// Stripe `2026-11-18`+ payment method allow-list (`allowed_payment_method_types[0]=card`).
+    /// Mutually exclusive with `payment_method_types`.
+    allowed_payment_method_types: []const []const u8 = &.{},
     client_reference_id: ?[]const u8 = null,
     customer: ?[]const u8 = null,
     customer_email: ?[]const u8 = null,
+    /// Optional Unix timestamp (seconds, must be positive) when the Checkout Session expires.
+    expires_at: ?i64 = null,
     idempotency_key: ?[]const u8 = null,
     metadata: []const MetadataEntry = &.{},
+    subscription_data: ?SubscriptionData = null,
     /// When set, `createCheckoutSession` verifies that the returned `amount_total` matches.
     expected_amount_total: ?i64 = null,
     /// When set, `createCheckoutSession` verifies that the returned `currency` matches (case-insensitive).
@@ -128,6 +138,13 @@ pub fn encodeCheckoutSessionForm(
         if (key.len == 0 or !common.isSafeHeaderValue(key)) return error.InvalidIdempotencyKey;
     }
 
+    if (request.payment_method_types.len > 0 and request.allowed_payment_method_types.len > 0) {
+        return error.ConflictingPaymentMethodTypes;
+    }
+    if (request.expires_at) |expires_at| {
+        if (expires_at <= 0) return error.InvalidExpiresAt;
+    }
+
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
@@ -136,9 +153,16 @@ pub fn encodeCheckoutSessionForm(
     try form.appendFormField(&buf, allocator, "cancel_url", request.cancel_url);
 
     for (request.payment_method_types, 0..) |method_type, idx| {
-        if (method_type.len == 0) return error.InvalidPaymentMethodType;
+        if (method_type.len == 0 or !common.isSafeToken(method_type)) return error.InvalidPaymentMethodType;
         var key_buf: [64]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "payment_method_types[{d}]", .{idx}) catch unreachable;
+        try form.appendFormField(&buf, allocator, key, method_type);
+    }
+
+    for (request.allowed_payment_method_types, 0..) |method_type, idx| {
+        if (method_type.len == 0 or !common.isSafeToken(method_type)) return error.InvalidPaymentMethodType;
+        var key_buf: [64]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "allowed_payment_method_types[{d}]", .{idx}) catch unreachable;
         try form.appendFormField(&buf, allocator, key, method_type);
     }
 
@@ -151,14 +175,15 @@ pub fn encodeCheckoutSessionForm(
     if (request.customer_email) |email| {
         try form.appendFormField(&buf, allocator, "customer_email", email);
     }
+    if (request.expires_at) |expires_at| {
+        var num_buf: [32]u8 = undefined;
+        const expires_val = std.fmt.bufPrint(&num_buf, "{d}", .{expires_at}) catch unreachable;
+        try form.appendFormField(&buf, allocator, "expires_at", expires_val);
+    }
 
-    for (request.metadata) |entry| {
-        if (entry.key.len == 0 or !common.isSafeHeaderValue(entry.key)) return error.InvalidMetadata;
-        try form.appendSeparator(&buf, allocator);
-        try buf.appendSlice(allocator, "metadata[");
-        try form.appendPercentEncoded(&buf, allocator, entry.key);
-        try buf.appendSlice(allocator, "]=");
-        try form.appendPercentEncoded(&buf, allocator, entry.value);
+    try appendMetadataEntries(&buf, allocator, "metadata", request.metadata);
+    if (request.subscription_data) |sub_data| {
+        try appendMetadataEntries(&buf, allocator, "subscription_data[metadata]", sub_data.metadata);
     }
 
     for (request.line_items, 0..) |item, idx| {
@@ -289,12 +314,62 @@ const RawCheckoutSession = struct {
     currency: ?[]const u8 = null,
 };
 
-pub fn parseAndValidateCheckoutSession(
+pub const CheckoutSessionValidationOptions = struct {
+    /// When set, verifies `livemode` matches `expected_mode` and `id` has the
+    /// matching prefix (`cs_test_` or `cs_live_`). When `null`, verifies `id`
+    /// matches the prefix implied by the session's own `livemode`.
+    expected_mode: ?common.Mode = null,
+    /// When set, verifies `mode` matches `expected_checkout_mode.apiValue()`.
+    expected_checkout_mode: ?CheckoutMode = null,
+    /// When set, verifies `client_reference_id` equals this value.
+    expected_client_reference_id: ?[]const u8 = null,
+    /// When set, verifies `amount_total` equals this value.
+    expected_amount_total: ?i64 = null,
+    /// When set, verifies `currency` matches case-insensitively.
+    expected_currency: ?[]const u8 = null,
+    /// When set, verifies `url` starts with this prefix and has a non-empty suffix.
+    expected_checkout_url_prefix: ?[]const u8 = common.default_checkout_url_prefix,
+
+    pub fn fromRequest(
+        request: CheckoutSessionRequest,
+        expected_mode: ?common.Mode,
+        expected_checkout_url_prefix: ?[]const u8,
+    ) CheckoutSessionValidationOptions {
+        return .{
+            .expected_mode = expected_mode,
+            .expected_checkout_mode = request.mode,
+            .expected_client_reference_id = request.client_reference_id,
+            .expected_amount_total = request.expected_amount_total,
+            .expected_currency = request.expected_currency,
+            .expected_checkout_url_prefix = expected_checkout_url_prefix,
+        };
+    }
+};
+
+fn appendMetadataEntries(
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    entries: []const MetadataEntry,
+) !void {
+    for (entries) |entry| {
+        if (entry.key.len == 0 or !common.isSafeHeaderValue(entry.key)) return error.InvalidMetadata;
+        try form.appendSeparator(buf, allocator);
+        try buf.appendSlice(allocator, prefix);
+        try buf.append(allocator, '[');
+        try form.appendPercentEncoded(buf, allocator, entry.key);
+        try buf.appendSlice(allocator, "]=");
+        try form.appendPercentEncoded(buf, allocator, entry.value);
+    }
+}
+
+/// Parses and validates a Stripe Checkout Session JSON response against `options`.
+///
+/// The caller owns the returned `CheckoutSession` and should call `deinit(allocator)`.
+pub fn parseCheckoutSessionResponse(
     allocator: std.mem.Allocator,
     raw_json: []const u8,
-    expected_mode: ?common.Mode,
-    expected_checkout_url_prefix: ?[]const u8,
-    request: CheckoutSessionRequest,
+    options: CheckoutSessionValidationOptions,
 ) !CheckoutSession {
     const parsed = try std.json.parseFromSlice(
         RawCheckoutSession,
@@ -305,7 +380,7 @@ pub fn parseAndValidateCheckoutSession(
     defer parsed.deinit();
     const raw = parsed.value;
 
-    const effective_mode: common.Mode = if (expected_mode) |m| blk: {
+    const effective_mode: common.Mode = if (options.expected_mode) |m| blk: {
         if (raw.livemode != m.isLive()) return error.StripeSessionMismatch;
         break :blk m;
     } else if (raw.livemode) .live_mode else .test_mode;
@@ -315,22 +390,27 @@ pub fn parseAndValidateCheckoutSession(
     if (!std.mem.startsWith(u8, raw.id, id_prefix) or raw.id.len <= id_prefix.len) {
         return error.StripeSessionMismatch;
     }
-    if (!std.mem.eql(u8, raw.mode, request.mode.apiValue())) return error.StripeSessionMismatch;
+    if (raw.mode.len == 0) return error.StripeSessionMismatch;
+    if (options.expected_checkout_mode) |expected_checkout_mode| {
+        if (!std.mem.eql(u8, raw.mode, expected_checkout_mode.apiValue())) {
+            return error.StripeSessionMismatch;
+        }
+    }
     if (url.len == 0) return error.StripeSessionMismatch;
-    if (expected_checkout_url_prefix) |prefix| {
+    if (options.expected_checkout_url_prefix) |prefix| {
         if (!std.mem.startsWith(u8, url, prefix) or url.len <= prefix.len) {
             return error.StripeSessionMismatch;
         }
     }
-    if (request.client_reference_id) |expected_ref| {
+    if (options.expected_client_reference_id) |expected_ref| {
         const actual_ref = raw.client_reference_id orelse return error.StripeSessionMismatch;
         if (!std.mem.eql(u8, actual_ref, expected_ref)) return error.StripeSessionMismatch;
     }
-    if (request.expected_amount_total) |expected_amount| {
+    if (options.expected_amount_total) |expected_amount| {
         const actual_amount = raw.amount_total orelse return error.StripeSessionMismatch;
         if (actual_amount != expected_amount) return error.StripeSessionMismatch;
     }
-    if (request.expected_currency) |expected_currency| {
+    if (options.expected_currency) |expected_currency| {
         const actual_currency = raw.currency orelse return error.StripeSessionMismatch;
         if (!std.ascii.eqlIgnoreCase(actual_currency, expected_currency)) {
             return error.StripeSessionMismatch;
@@ -363,4 +443,18 @@ pub fn parseAndValidateCheckoutSession(
         .amount_total = raw.amount_total,
         .currency = currency,
     };
+}
+
+pub fn parseAndValidateCheckoutSession(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+    expected_mode: ?common.Mode,
+    expected_checkout_url_prefix: ?[]const u8,
+    request: CheckoutSessionRequest,
+) !CheckoutSession {
+    return parseCheckoutSessionResponse(
+        allocator,
+        raw_json,
+        CheckoutSessionValidationOptions.fromRequest(request, expected_mode, expected_checkout_url_prefix),
+    );
 }

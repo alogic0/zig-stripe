@@ -105,10 +105,70 @@ pub fn validateStrictBaseUrl(url: []const u8) !void {
     return error.InvalidEndpoint;
 }
 
-/// Validates a Stripe API resource path (e.g. `"/v1/customers"`).
+/// Validates a Stripe API resource path without a query string (e.g. `"/v1/customers"`).
 pub fn validateApiPath(path: []const u8) !void {
+    try validateApiPathImpl(path, false);
+}
+
+/// Validates a Stripe API resource path with an optional query string
+/// (e.g. `"/v1/invoices?subscription=sub_1&status=paid&limit=24"`).
+pub fn validateApiPathWithQuery(path: []const u8) !void {
+    try validateApiPathImpl(path, true);
+}
+
+fn validateApiPathImpl(path: []const u8, allow_query: bool) !void {
     if (path.len < 2 or path[0] != '/') return error.InvalidPath;
-    if (std.mem.startsWith(u8, path, "//")) return error.InvalidPath;
     if (!isSafeToken(path)) return error.InvalidPath;
-    if (std.mem.indexOfAny(u8, path, "?#") != null) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, path, '#') != null) return error.InvalidPath;
+
+    const path_part = if (std.mem.indexOfScalar(u8, path, '?')) |q_idx| blk: {
+        if (!allow_query) return error.InvalidPath;
+        const query = path[q_idx + 1 ..];
+        if (query.len == 0) return error.InvalidPath;
+        break :blk path[0..q_idx];
+    } else path;
+
+    if (path_part.len < 2 or path_part[0] != '/') return error.InvalidPath;
+    if (std.mem.indexOf(u8, path_part, "//") != null) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, path_part, '\\') != null) return error.InvalidPath;
+    if (containsEncodedSlash(path_part)) return error.InvalidPath;
+
+    var segs = std.mem.splitScalar(u8, path_part[1..], '/');
+    while (segs.next()) |seg| {
+        if (isDotSegment(seg)) return error.InvalidPath;
+    }
+}
+
+fn isDotSegment(seg: []const u8) bool {
+    var dots: usize = 0;
+    var i: usize = 0;
+    while (i < seg.len) {
+        if (seg[i] == '.') {
+            dots += 1;
+            i += 1;
+        } else if (i + 3 <= seg.len and seg[i] == '%' and seg[i + 1] == '2' and (seg[i + 2] == 'e' or seg[i + 2] == 'E')) {
+            dots += 1;
+            i += 3;
+        } else {
+            return false;
+        }
+        if (dots > 2) return false;
+    }
+    return dots == 1 or dots == 2;
+}
+
+fn containsEncodedSlash(path_part: []const u8) bool {
+    var i: usize = 0;
+    while (i + 2 < path_part.len) : (i += 1) {
+        if (path_part[i] == '%') {
+            const h1 = path_part[i + 1];
+            const h2 = path_part[i + 2];
+            if ((h1 == '2' and (h2 == 'f' or h2 == 'F')) or
+                (h1 == '5' and (h2 == 'c' or h2 == 'C')))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }

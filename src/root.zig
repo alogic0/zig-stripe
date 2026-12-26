@@ -57,12 +57,15 @@ pub const backoffSeconds = retry_mod.backoffSeconds;
 pub const ClientConfig = checkout_mod.ClientConfig;
 pub const CheckoutMode = checkout_mod.CheckoutMode;
 pub const MetadataEntry = checkout_mod.MetadataEntry;
+pub const SubscriptionData = checkout_mod.SubscriptionData;
 pub const Recurring = checkout_mod.Recurring;
 pub const PriceData = checkout_mod.PriceData;
 pub const LineItem = checkout_mod.LineItem;
 pub const CheckoutSessionRequest = checkout_mod.CheckoutSessionRequest;
 pub const CheckoutSession = checkout_mod.CheckoutSession;
+pub const CheckoutSessionValidationOptions = checkout_mod.CheckoutSessionValidationOptions;
 pub const encodeCheckoutSessionForm = checkout_mod.encodeCheckoutSessionForm;
+pub const parseCheckoutSessionResponse = checkout_mod.parseCheckoutSessionResponse;
 pub const createCheckoutSession = checkout_mod.createCheckoutSession;
 
 // General Stripe V1 resource client
@@ -71,6 +74,7 @@ pub const ApiErrorKind = client_mod.ApiErrorKind;
 pub const ApiError = client_mod.ApiError;
 pub const V1Response = client_mod.V1Response;
 pub const ApiResult = client_mod.ApiResult;
+pub const CheckoutSessionResult = client_mod.CheckoutSessionResult;
 pub const V1Client = client_mod.V1Client;
 
 // Webhook event parsing

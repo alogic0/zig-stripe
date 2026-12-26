@@ -108,6 +108,20 @@ pub const ApiResult = union(enum) {
     }
 };
 
+pub const CheckoutSessionResult = union(enum) {
+    ok: checkout.CheckoutSession,
+    api_error: ApiError,
+    connection_error: transport.ConnectionFailure,
+
+    pub fn deinit(self: *CheckoutSessionResult, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .ok => |s| s.deinit(allocator),
+            .api_error => |*e| e.deinit(allocator),
+            .connection_error => |*c| c.deinit(allocator),
+        }
+    }
+};
+
 pub const V1Client = struct {
     config: V1Config,
 
@@ -116,12 +130,55 @@ pub const V1Client = struct {
         return .{ .config = config };
     }
 
+    /// Sends an HTTP GET request to `path` (e.g. `"/v1/subscriptions/sub_123"` or
+    /// `"/v1/invoices?subscription=sub_123&status=paid&limit=24"`) with Stripe V1
+    /// retry/backoff semantics and `Authorization` + optional `Stripe-Version` headers.
+    ///
+    /// Safe query strings in `path` are permitted while fragments (`#`), control
+    /// characters, whitespace, empty queries, and `.`/`..` path traversal are rejected.
+    /// GET requests do not send `Idempotency-Key` or `Content-Type` headers.
+    pub fn get(
+        self: V1Client,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+    ) !ApiResult {
+        try self.config.validate();
+        try common.validateApiPathWithQuery(path);
+
+        const base = std.mem.trimEnd(u8, self.config.api_base_url, "/");
+        const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, path });
+        defer allocator.free(url);
+
+        const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{self.config.secret_key});
+        defer allocator.free(auth_header);
+
+        var headers_buf: [2]std.http.Header = undefined;
+        var header_count: usize = 0;
+        headers_buf[header_count] = .{ .name = "Authorization", .value = auth_header };
+        header_count += 1;
+        if (self.config.api_version) |version| {
+            headers_buf[header_count] = .{ .name = "Stripe-Version", .value = version };
+            header_count += 1;
+        }
+
+        return self.sendWithRetry(allocator, io, .{
+            .method = .GET,
+            .url = url,
+            .headers = headers_buf[0..header_count],
+            .body = "",
+            .timeout_ms = self.config.timeout_ms,
+            .max_response_bytes = self.config.max_response_bytes,
+        });
+    }
+
     /// Sends an `application/x-www-form-urlencoded` POST request to `path`
     /// (e.g. `"/v1/customers"`) with Stripe V1 retry/backoff semantics and a
     /// single `Idempotency-Key` reused across all attempts.
     ///
-    /// When `idempotency_key` is `null`, a random UUIDv4 is generated once
-    /// before the first attempt and reused across retries.
+    /// POST requests always include an `Idempotency-Key` header: when
+    /// `idempotency_key` is `null`, a random UUIDv4 is generated once before
+    /// the first attempt and reused across retries.
     pub fn postForm(
         self: V1Client,
         allocator: std.mem.Allocator,
@@ -164,15 +221,22 @@ pub const V1Client = struct {
             header_count += 1;
         }
 
-        const http_req: transport.HttpRequest = .{
+        return self.sendWithRetry(allocator, io, .{
             .method = .POST,
             .url = url,
             .headers = headers_buf[0..header_count],
             .body = form_body,
             .timeout_ms = self.config.timeout_ms,
             .max_response_bytes = self.config.max_response_bytes,
-        };
+        });
+    }
 
+    fn sendWithRetry(
+        self: V1Client,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        http_req: transport.HttpRequest,
+    ) !ApiResult {
         const active_transport = self.config.transport orelse transport.defaultTransport();
         const retry_config: retry.RetryConfig = .{
             .max_network_retries = self.config.max_network_retries,
@@ -250,6 +314,38 @@ pub const V1Client = struct {
     }
 
     /// Creates a Stripe Checkout Session via `/v1/checkout/sessions` using this
+    /// client's transport, retry policy, and config, returning a structured
+    /// `CheckoutSessionResult` that preserves exact `ApiError` status/classification
+    /// and `ConnectionFailure` details alongside validated `CheckoutSession` output.
+    pub fn createCheckoutSessionResult(
+        self: V1Client,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        request: checkout.CheckoutSessionRequest,
+    ) !CheckoutSessionResult {
+        try self.config.validate();
+        const form_body = try checkout.encodeCheckoutSessionForm(allocator, request);
+        defer allocator.free(form_body);
+
+        var result = try self.postForm(allocator, io, "/v1/checkout/sessions", form_body, request.idempotency_key);
+        switch (result) {
+            .ok => |*resp| {
+                defer resp.deinit(allocator);
+                const session = try checkout.parseAndValidateCheckoutSession(
+                    allocator,
+                    resp.raw_body,
+                    self.config.mode,
+                    self.config.expected_checkout_url_prefix,
+                    request,
+                );
+                return .{ .ok = session };
+            },
+            .api_error => |api_err| return .{ .api_error = api_err },
+            .connection_error => |failure| return .{ .connection_error = failure },
+        }
+    }
+
+    /// Creates a Stripe Checkout Session via `/v1/checkout/sessions` using this
     /// client's transport, retry policy, and config, and validates the response.
     pub fn createCheckoutSession(
         self: V1Client,
@@ -257,27 +353,19 @@ pub const V1Client = struct {
         io: std.Io,
         request: checkout.CheckoutSessionRequest,
     ) !checkout.CheckoutSession {
-        try self.config.validate();
-        const form_body = try checkout.encodeCheckoutSessionForm(allocator, request);
-        defer allocator.free(form_body);
-
-        var result = try self.postForm(allocator, io, "/v1/checkout/sessions", form_body, request.idempotency_key);
-        defer result.deinit(allocator);
-
-        return switch (result) {
-            .ok => |resp| checkout.parseAndValidateCheckoutSession(
-                allocator,
-                resp.raw_body,
-                self.config.mode,
-                self.config.expected_checkout_url_prefix,
-                request,
-            ),
-            .api_error => error.StripeSessionUnavailable,
-            .connection_error => |failure| if (failure.timed_out)
-                error.StripeTimeout
-            else
-                error.StripeSessionUnavailable,
-        };
+        var result = try self.createCheckoutSessionResult(allocator, io, request);
+        switch (result) {
+            .ok => |session| return session,
+            .api_error => |*api_err| {
+                api_err.deinit(allocator);
+                return error.StripeSessionUnavailable;
+            },
+            .connection_error => |*failure| {
+                const timed_out = failure.timed_out;
+                failure.deinit(allocator);
+                return if (timed_out) error.StripeTimeout else error.StripeSessionUnavailable;
+            },
+        }
     }
 };
 

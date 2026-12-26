@@ -93,6 +93,10 @@ pub const CheckoutEventKind = enum {
 pub const ParseEventOptions = struct {
     /// When set, rejects events whose `livemode` does not match `expected_mode` with `error.ModeMismatch`.
     expected_mode: ?common.Mode = null,
+    /// When non-empty, requires every entry to match a string field in `data.object.metadata`.
+    /// Evaluated before strict Checkout Session field validation so unrelated or minimal
+    /// events from other integrations cleanly return `null` instead of an error.
+    filter_metadata: []const checkout.MetadataEntry = &.{},
 };
 
 pub const CheckoutEvent = struct {
@@ -104,6 +108,7 @@ pub const CheckoutEvent = struct {
     mode: []const u8,
     status: ?[]const u8 = null,
     payment_status: ?[]const u8 = null,
+    payment_intent: ?[]const u8 = null,
     client_reference_id: ?[]const u8 = null,
     customer: ?[]const u8 = null,
     customer_email: ?[]const u8 = null,
@@ -129,6 +134,7 @@ pub const CheckoutEvent = struct {
         allocator.free(self.mode);
         if (self.status) |value| allocator.free(value);
         if (self.payment_status) |value| allocator.free(value);
+        if (self.payment_intent) |value| allocator.free(value);
         if (self.client_reference_id) |value| allocator.free(value);
         if (self.customer) |value| allocator.free(value);
         if (self.customer_email) |value| allocator.free(value);
@@ -161,6 +167,10 @@ pub fn parseCheckoutEvent(
     const kind = CheckoutEventKind.fromEventType(envelope.event_type) orelse return null;
     const obj = envelope.data_object.object;
 
+    if (options.filter_metadata.len > 0 and !matchesMetadataFilter(obj, options.filter_metadata)) {
+        return null;
+    }
+
     const object_type = try requireStringField(obj, "object");
     if (!std.mem.eql(u8, object_type, "checkout.session")) return error.InvalidCheckoutEvent;
 
@@ -180,6 +190,7 @@ pub fn parseCheckoutEvent(
 
     const status = try optionalStringField(obj, "status");
     const payment_status = try optionalStringField(obj, "payment_status");
+    const payment_intent = try optionalStringField(obj, "payment_intent");
     const client_reference_id = try optionalStringField(obj, "client_reference_id");
     const customer = try optionalStringField(obj, "customer");
     const customer_email = try optionalStringField(obj, "customer_email");
@@ -211,6 +222,8 @@ pub fn parseCheckoutEvent(
     errdefer if (owned_status) |s| allocator.free(s);
     const owned_payment_status = if (payment_status) |s| try allocator.dupe(u8, s) else null;
     errdefer if (owned_payment_status) |s| allocator.free(s);
+    const owned_payment_intent = if (payment_intent) |s| try allocator.dupe(u8, s) else null;
+    errdefer if (owned_payment_intent) |s| allocator.free(s);
     const owned_ref = if (client_reference_id) |s| try allocator.dupe(u8, s) else null;
     errdefer if (owned_ref) |s| allocator.free(s);
     const owned_customer = if (customer) |s| try allocator.dupe(u8, s) else null;
@@ -250,6 +263,7 @@ pub fn parseCheckoutEvent(
         .mode = owned_mode,
         .status = owned_status,
         .payment_status = owned_payment_status,
+        .payment_intent = owned_payment_intent,
         .client_reference_id = owned_ref,
         .customer = owned_customer,
         .customer_email = owned_email,
@@ -257,6 +271,18 @@ pub fn parseCheckoutEvent(
         .amount_total = amount_total,
         .metadata = owned_metadata,
     };
+}
+
+fn matchesMetadataFilter(obj: std.json.ObjectMap, filters: []const checkout.MetadataEntry) bool {
+    const meta_val = obj.get("metadata") orelse return false;
+    if (meta_val != .object) return false;
+    const meta_map = meta_val.object;
+    for (filters) |required| {
+        const actual = meta_map.get(required.key) orelse return false;
+        if (actual != .string) return false;
+        if (!std.mem.eql(u8, actual.string, required.value)) return false;
+    }
+    return true;
 }
 
 fn requireStringField(obj: std.json.ObjectMap, key: []const u8) ![]const u8 {

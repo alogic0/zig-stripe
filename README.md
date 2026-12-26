@@ -4,10 +4,11 @@ A general-purpose Stripe V1 API client, Checkout Session client, and Webhook ver
 
 ## Features
 
-- **General Stripe V1 resource client (`V1Client`, `V1Config`, `ApiResult`, `V1Response`, `ApiError`)**:
-  - `postForm` and `postParams` for arbitrary Stripe V1 endpoints plus convenience helpers: `createCustomer`, `createPaymentIntent`, `createSetupIntent`, and `createCheckoutSession`.
+- **General Stripe V1 resource client (`V1Client`, `V1Config`, `ApiResult`, `CheckoutSessionResult`, `V1Response`, `ApiError`)**:
+  - `get`, `postForm`, and `postParams` for arbitrary Stripe V1 endpoints plus convenience helpers: `createCustomer`, `createPaymentIntent`, `createSetupIntent`, `createCheckoutSession`, and `createCheckoutSessionResult`.
+  - `get` supports safe query strings (e.g., `"/v1/invoices?subscription=sub_1&status=paid&limit=24"`) while rejecting `#` fragments, control characters, whitespace, empty queries, and `.`/`..` path traversal, sending `Authorization` and optional `Stripe-Version` without `Idempotency-Key`.
   - Strict endpoint validation (requires `https://` except loopback `127.0.0.1` / `localhost` / `::1`; rejects control characters, CRLF, and embedded credentials).
-  - Optional test/live key prefix enforcement (`mode: ?Mode = null`), configurable `Stripe-Version`, automatic single UUIDv4 `Idempotency-Key` generation when none is supplied, and structured `ApiError` classification (`card_error`, `rate_limit_error`, `authentication_error`, `idempotency_error`, `invalid_request_error`, `permission_error`, `api_error`, `invalid_response`).
+  - Optional test/live key prefix enforcement (`mode: ?Mode = null`), configurable `Stripe-Version`, automatic single UUIDv4 `Idempotency-Key` generation on POST when `idempotency_key` is `null` (reused across retries), and structured `ApiError` classification (`card_error`, `rate_limit_error`, `authentication_error`, `idempotency_error`, `invalid_request_error`, `permission_error`, `api_error`, `invalid_response`) preserving exact HTTP status codes.
 - **Stripe V1 retry & backoff policy (`RetryConfig`, `shouldRetry`, `backoffSeconds`, `RetryHooks`)**:
   - Honors `Stripe-Should-Retry: true` / `false` first; otherwise retries HTTP `409`, `>= 500`, and retryable connection errors up to `max_network_retries` (default `2`).
   - Exponential backoff (`0.5, 1, 2, 4, 5`s base) with jitter `max(0.5, base * 0.5 * (1 + random_unit))` and integer `Retry-After` support within `1..=60` seconds.
@@ -21,8 +22,13 @@ A general-purpose Stripe V1 API client, Checkout Session client, and Webhook ver
   - Constant-time HMAC-SHA256 verification of `Stripe-Signature` headers (`t=...`, `v1=...`) with multiple rotated `v1=` signatures.
   - Strict default `verifySignature` (300s replay window, rejects future/expired timestamps, duplicate `t=`, oversized headers `> 4096` bytes, and non-digit timestamps).
   - Configurable `verifySignatureWithOptions` with overflow-safe `i128` nanosecond precision, `allow_future_timestamps`, `duplicate_timestamp_policy` (`.reject` / `.first_wins`), `max_header_bytes`, `allow_numeric_underscores`, and `require_valid_utf8_payload`.
-- **Checkout Session client (`createCheckoutSession`, `encodeCheckoutSessionForm`)** and **Webhook event parsing (`parseEventEnvelope`, `parseCheckoutEvent`)**:
-  - Full v0.1.0 API preserved with 100% backward compatibility.
+- **Checkout Session client (`createCheckoutSession`, `encodeCheckoutSessionForm`, `parseCheckoutSessionResponse`, `CheckoutSessionValidationOptions`, `SubscriptionData`)**:
+  - Supports Stripe `2026-11-18`+ `allowed_payment_method_types` (mutually exclusive with `payment_method_types`), `expires_at`, and `subscription_data.metadata`.
+  - Standalone `parseCheckoutSessionResponse` validates Checkout Session JSON responses against `expected_mode`, `expected_checkout_mode`, `expected_client_reference_id`, `expected_amount_total`, `expected_currency`, and `expected_checkout_url_prefix`.
+- **Webhook event parsing (`parseEventEnvelope`, `parseCheckoutEvent`, `ParseEventOptions`)**:
+  - Extracts `CheckoutEvent.payment_intent` alongside session metadata and payment status.
+  - Optional `ParseEventOptions.filter_metadata` filters by `data.object.metadata` before strict checkout validation so unrelated checkout events cleanly return `null`.
+  - Full v0.1.0 and v0.2.0 APIs preserved with 100% backward compatibility.
 
 ## Usage
 
@@ -56,13 +62,19 @@ pub fn createCustomer(allocator: std.mem.Allocator, io: std.Io, secret_key: []co
             _ = customer_id;
         },
         .api_error => |api_err| {
+            _ = api_err.status;
             _ = api_err.kind;
             _ = api_err.message;
         },
         .connection_error => |conn_err| {
             _ = conn_err.retryable;
+            _ = conn_err.timed_out;
         },
     }
+
+    // Read resources with query parameters (no Idempotency-Key sent on GET)
+    var invoices = try client.get(allocator, io, "/v1/invoices?status=paid&limit=24");
+    defer invoices.deinit(allocator);
 }
 ```
 
@@ -90,11 +102,16 @@ pub fn handleWebhook(
         return error.InvalidSignature;
     }
 
-    if (try stripe.parseCheckoutEvent(allocator, raw_body, .{ .expected_mode = .test_mode })) |event| {
+    if (try stripe.parseCheckoutEvent(allocator, raw_body, .{
+        .expected_mode = .test_mode,
+        .filter_metadata = &.{.{ .key = "integration", .value = "my_checkout" }},
+    })) |event| {
         defer event.deinit(allocator);
         if (event.kind.isPaymentSuccess() and event.isPaid()) {
             const order_id = event.client_reference_id orelse return;
+            const intent_id = event.payment_intent;
             _ = order_id;
+            _ = intent_id;
         }
     }
 }
@@ -128,7 +145,8 @@ const session = try stripe.createCheckoutSession(allocator, io, .{
     .cancel_url = "https://example.com/checkout/cancel",
     .client_reference_id = "order_123",
     .idempotency_key = "checkout-order_123",
-    .payment_method_types = &.{"card"},
+    .allowed_payment_method_types = &.{"card"},
+    .expires_at = 1800003600,
     .line_items = &.{
         .{
             .quantity = 1,
@@ -147,6 +165,8 @@ const session = try stripe.createCheckoutSession(allocator, io, .{
 });
 defer session.deinit(allocator);
 ```
+
+For exact HTTP error classification (`400`/`401`/`403`/`429`) alongside validated session parsing, use `V1Client.createCheckoutSessionResult` or combine `V1Client.postForm` with `parseCheckoutSessionResponse`.
 
 ## Testing
 

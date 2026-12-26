@@ -1668,3 +1668,850 @@ test "V1Client and encodeFormJson handle OOM without leaks" {
         .{Context{ .io = std.testing.io }},
     );
 }
+
+// ============================================================================
+// v0.3.0 Tests: Endive Checkout Fields, V1Client.get, Response Validation,
+// Webhook payment_intent & filter_metadata
+// ============================================================================
+
+test "encodeCheckoutSessionForm supports allowed_payment_method_types, expires_at, and subscription_data" {
+    const allocator = std.testing.allocator;
+
+    // 1. One-off Endive request with allowed_payment_method_types and no expires_at / subscription_data
+    {
+        const body = try stripe.encodeCheckoutSessionForm(allocator, .{
+            .mode = .payment,
+            .success_url = "https://merchant.example/return?id=ord_1",
+            .cancel_url = "https://merchant.example/return?id=ord_1",
+            .allowed_payment_method_types = &.{ "card", "link" },
+            .client_reference_id = "ord_1",
+            .metadata = &.{
+                .{ .key = "integration", .value = "oneoff_scope" },
+                .{ .key = "owner", .value = "acct_1" },
+            },
+            .line_items = &.{.{
+                .quantity = 1,
+                .price_data = .{
+                    .currency = "usd",
+                    .unit_amount = 1000,
+                    .product_name = "Credit Pack",
+                },
+            }},
+        });
+        defer allocator.free(body);
+
+        try std.testing.expectEqualStrings("payment", testFormField(body, "mode").?);
+        try std.testing.expectEqualStrings("card", testFormField(body, "allowed_payment_method_types[0]").?);
+        try std.testing.expectEqualStrings("link", testFormField(body, "allowed_payment_method_types[1]").?);
+        try std.testing.expect(testFormField(body, "payment_method_types[0]") == null);
+        try std.testing.expect(testFormField(body, "expires_at") == null);
+        try std.testing.expectEqualStrings("oneoff_scope", testFormField(body, "metadata[integration]").?);
+    }
+
+    // 2. Recurring subscription with allowed_payment_method_types, expires_at, and subscription_data.metadata
+    {
+        const body = try stripe.encodeCheckoutSessionForm(allocator, .{
+            .mode = .subscription,
+            .success_url = "https://merchant.example/return?id=sub_ord_1",
+            .cancel_url = "https://merchant.example/return?id=sub_ord_1",
+            .allowed_payment_method_types = &.{"card"},
+            .client_reference_id = "sub_ord_1",
+            .expires_at = 1800002100,
+            .metadata = &.{
+                .{ .key = "integration", .value = "sub_scope" },
+            },
+            .subscription_data = .{
+                .metadata = &.{
+                    .{ .key = "integration", .value = "sub_scope" },
+                    .{ .key = "order", .value = "sub_ord_1" },
+                    .{ .key = "tag[a]", .value = "x & y" },
+                },
+            },
+            .line_items = &.{.{
+                .quantity = 1,
+                .price_data = .{
+                    .currency = "usd",
+                    .unit_amount = 4200,
+                    .product_name = "Monthly Plan",
+                    .recurring = .{ .interval = "month" },
+                },
+            }},
+        });
+        defer allocator.free(body);
+
+        try std.testing.expectEqualStrings("subscription", testFormField(body, "mode").?);
+        try std.testing.expectEqualStrings("card", testFormField(body, "allowed_payment_method_types[0]").?);
+        try std.testing.expectEqualStrings("1800002100", testFormField(body, "expires_at").?);
+        try std.testing.expectEqualStrings("sub_scope", testFormField(body, "subscription_data[metadata][integration]").?);
+        try std.testing.expectEqualStrings("sub_ord_1", testFormField(body, "subscription_data[metadata][order]").?);
+        try std.testing.expectEqualStrings("x%20%26%20y", testFormField(body, "subscription_data[metadata][tag%5Ba%5D]").?);
+        try std.testing.expectEqualStrings("month", testFormField(body, "line_items[0][price_data][recurring][interval]").?);
+    }
+
+    // 3. Empty subscription_data metadata is allowed
+    {
+        const body = try stripe.encodeCheckoutSessionForm(allocator, .{
+            .mode = .setup,
+            .success_url = "https://merchant.example/ok",
+            .cancel_url = "https://merchant.example/cancel",
+            .subscription_data = .{},
+        });
+        defer allocator.free(body);
+        try std.testing.expectEqualStrings("setup", testFormField(body, "mode").?);
+    }
+
+    // 4. Rejects conflicting payment_method_types and allowed_payment_method_types
+    try std.testing.expectError(error.ConflictingPaymentMethodTypes, stripe.encodeCheckoutSessionForm(allocator, .{
+        .mode = .setup,
+        .success_url = "https://merchant.example/ok",
+        .cancel_url = "https://merchant.example/cancel",
+        .payment_method_types = &.{"card"},
+        .allowed_payment_method_types = &.{"card"},
+    }));
+
+    // 5. Rejects empty or unsafe entries in allowed_payment_method_types and payment_method_types
+    try std.testing.expectError(error.InvalidPaymentMethodType, stripe.encodeCheckoutSessionForm(allocator, .{
+        .mode = .setup,
+        .success_url = "https://merchant.example/ok",
+        .cancel_url = "https://merchant.example/cancel",
+        .allowed_payment_method_types = &.{""},
+    }));
+    try std.testing.expectError(error.InvalidPaymentMethodType, stripe.encodeCheckoutSessionForm(allocator, .{
+        .mode = .setup,
+        .success_url = "https://merchant.example/ok",
+        .cancel_url = "https://merchant.example/cancel",
+        .allowed_payment_method_types = &.{"card\r\n"},
+    }));
+    try std.testing.expectError(error.InvalidPaymentMethodType, stripe.encodeCheckoutSessionForm(allocator, .{
+        .mode = .setup,
+        .success_url = "https://merchant.example/ok",
+        .cancel_url = "https://merchant.example/cancel",
+        .payment_method_types = &.{"bad type"},
+    }));
+
+    // 6. Rejects non-positive expires_at
+    for ([_]i64{ 0, -1, std.math.minInt(i64) }) |bad_ts| {
+        try std.testing.expectError(error.InvalidExpiresAt, stripe.encodeCheckoutSessionForm(allocator, .{
+            .mode = .setup,
+            .success_url = "https://merchant.example/ok",
+            .cancel_url = "https://merchant.example/cancel",
+            .expires_at = bad_ts,
+        }));
+    }
+
+    // 7. Rejects invalid subscription_data metadata keys (empty or control chars)
+    try std.testing.expectError(error.InvalidMetadata, stripe.encodeCheckoutSessionForm(allocator, .{
+        .mode = .setup,
+        .success_url = "https://merchant.example/ok",
+        .cancel_url = "https://merchant.example/cancel",
+        .subscription_data = .{ .metadata = &.{.{ .key = "", .value = "v" }} },
+    }));
+    try std.testing.expectError(error.InvalidMetadata, stripe.encodeCheckoutSessionForm(allocator, .{
+        .mode = .setup,
+        .success_url = "https://merchant.example/ok",
+        .cancel_url = "https://merchant.example/cancel",
+        .subscription_data = .{ .metadata = &.{.{ .key = "bad\r\nkey", .value = "v" }} },
+    }));
+}
+
+test "parseCheckoutSessionResponse validates mode, checkout mode, amount, currency, ref, and URL prefix" {
+    const allocator = std.testing.allocator;
+
+    const valid_live_json =
+        \\{"id":"cs_live_abc123","url":"https://checkout.stripe.com/c/pay/cs_live_abc123","livemode":true,"mode":"subscription","status":"open","payment_status":"unpaid","client_reference_id":"ord_99","amount_total":4200,"currency":"USD"}
+    ;
+
+    // Full validation passes (including case-insensitive currency)
+    {
+        const session = try stripe.parseCheckoutSessionResponse(allocator, valid_live_json, .{
+            .expected_mode = .live_mode,
+            .expected_checkout_mode = .subscription,
+            .expected_client_reference_id = "ord_99",
+            .expected_amount_total = 4200,
+            .expected_currency = "usd",
+            .expected_checkout_url_prefix = stripe.default_checkout_url_prefix,
+        });
+        defer session.deinit(allocator);
+
+        try std.testing.expectEqualStrings("cs_live_abc123", session.id);
+        try std.testing.expectEqualStrings("https://checkout.stripe.com/c/pay/cs_live_abc123", session.url);
+        try std.testing.expect(session.livemode);
+        try std.testing.expectEqualStrings("subscription", session.mode);
+        try std.testing.expectEqualStrings("ord_99", session.client_reference_id.?);
+        try std.testing.expectEqual(@as(?i64, 4200), session.amount_total);
+        try std.testing.expectEqualStrings("USD", session.currency.?);
+    }
+
+    // Minimal options (all optional expectations null, custom URL prefix null)
+    {
+        const custom_url_json =
+            \\{"id":"cs_test_min","url":"https://pay.custom.example/s/1","livemode":false,"mode":"setup"}
+        ;
+        const session = try stripe.parseCheckoutSessionResponse(allocator, custom_url_json, .{
+            .expected_checkout_url_prefix = null,
+        });
+        defer session.deinit(allocator);
+        try std.testing.expectEqualStrings("cs_test_min", session.id);
+        try std.testing.expect(!session.livemode);
+    }
+
+    // CheckoutSessionValidationOptions.fromRequest matches request fields
+    {
+        const req: stripe.CheckoutSessionRequest = .{
+            .mode = .subscription,
+            .success_url = "https://example.test/ok",
+            .cancel_url = "https://example.test/cancel",
+            .client_reference_id = "ord_99",
+            .expected_amount_total = 4200,
+            .expected_currency = "usd",
+        };
+        const opts = stripe.CheckoutSessionValidationOptions.fromRequest(
+            req,
+            .live_mode,
+            stripe.default_checkout_url_prefix,
+        );
+        const session = try stripe.parseCheckoutSessionResponse(allocator, valid_live_json, opts);
+        defer session.deinit(allocator);
+        try std.testing.expectEqualStrings("cs_live_abc123", session.id);
+    }
+
+    // Mismatch cases
+    try std.testing.expectError(error.StripeSessionMismatch, stripe.parseCheckoutSessionResponse(allocator, valid_live_json, .{
+        .expected_mode = .test_mode,
+    }));
+    try std.testing.expectError(error.StripeSessionMismatch, stripe.parseCheckoutSessionResponse(allocator, valid_live_json, .{
+        .expected_mode = .live_mode,
+        .expected_checkout_mode = .payment,
+    }));
+    try std.testing.expectError(error.StripeSessionMismatch, stripe.parseCheckoutSessionResponse(allocator, valid_live_json, .{
+        .expected_client_reference_id = "wrong_ord",
+    }));
+    try std.testing.expectError(error.StripeSessionMismatch, stripe.parseCheckoutSessionResponse(allocator, valid_live_json, .{
+        .expected_amount_total = 100,
+    }));
+    try std.testing.expectError(error.StripeSessionMismatch, stripe.parseCheckoutSessionResponse(allocator, valid_live_json, .{
+        .expected_currency = "eur",
+    }));
+    try std.testing.expectError(error.StripeSessionMismatch, stripe.parseCheckoutSessionResponse(allocator, valid_live_json, .{
+        .expected_checkout_url_prefix = "https://other.stripe.com/",
+    }));
+
+    // Bad ID prefix, empty URL, or missing URL
+    const bad_payloads = [_][]const u8{
+        \\{"id":"cs_test_wrong","url":"https://checkout.stripe.com/c/pay/1","livemode":true,"mode":"payment"}
+        ,
+        \\{"id":"cs_test_","url":"https://checkout.stripe.com/c/pay/1","livemode":false,"mode":"payment"}
+        ,
+        \\{"id":"cs_test_1","url":"https://checkout.stripe.com/","livemode":false,"mode":"payment"}
+        ,
+        \\{"id":"cs_test_1","url":null,"livemode":false,"mode":"payment"}
+        ,
+        \\{"id":"cs_test_1","url":"https://checkout.stripe.com/c/pay/1","livemode":false,"mode":""}
+        ,
+    };
+    for (bad_payloads) |payload| {
+        try std.testing.expectError(
+            error.StripeSessionMismatch,
+            stripe.parseCheckoutSessionResponse(allocator, payload, .{}),
+        );
+    }
+}
+
+test "V1Client.createCheckoutSessionResult and createCheckoutSession send Endive fields and classify errors" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const req: stripe.CheckoutSessionRequest = .{
+        .mode = .subscription,
+        .success_url = "https://merchant.example/ok",
+        .cancel_url = "https://merchant.example/cancel",
+        .allowed_payment_method_types = &.{"card"},
+        .client_reference_id = "ord_pro_1",
+        .expires_at = 1800002100,
+        .idempotency_key = "idem-pro-1",
+        .metadata = &.{.{ .key = "integration", .value = "pro_scope" }},
+        .subscription_data = .{
+            .metadata = &.{
+                .{ .key = "integration", .value = "pro_scope" },
+                .{ .key = "order", .value = "ord_pro_1" },
+            },
+        },
+        .line_items = &.{.{
+            .quantity = 1,
+            .price_data = .{
+                .currency = "usd",
+                .unit_amount = 4200,
+                .product_name = "Pro Plan",
+                .recurring = .{ .interval = "month" },
+            },
+        }},
+        .expected_amount_total = 4200,
+        .expected_currency = "usd",
+    };
+
+    // 1. Success via V1Client.createCheckoutSessionResult
+    {
+        const script = [_]ScriptedAttempt{
+            .{ .response = .{
+                .status = 200,
+                .body =
+                \\{"id":"cs_live_pro1","url":"https://checkout.stripe.com/c/pay/cs_live_pro1","livemode":true,"mode":"subscription","client_reference_id":"ord_pro_1","amount_total":4200,"currency":"usd"}
+                ,
+            } },
+        };
+        var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+        defer mock.deinit();
+
+        const client = try stripe.V1Client.init(.{
+            .secret_key = "rk_live_fixture123",
+            .mode = .live_mode,
+            .max_network_retries = 0,
+            .transport = mock.transport(),
+        });
+
+        var res = try client.createCheckoutSessionResult(allocator, io, req);
+        defer res.deinit(allocator);
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqualStrings("cs_live_pro1", res.ok.id);
+        try std.testing.expectEqual(@as(usize, 1), mock.recorded.items.len);
+        const body = mock.recorded.items[0].body;
+        try std.testing.expectEqualStrings("card", testFormField(body, "allowed_payment_method_types[0]").?);
+        try std.testing.expectEqualStrings("1800002100", testFormField(body, "expires_at").?);
+        try std.testing.expectEqualStrings("pro_scope", testFormField(body, "subscription_data[metadata][integration]").?);
+        try std.testing.expectEqualStrings("ord_pro_1", testFormField(body, "subscription_data[metadata][order]").?);
+    }
+
+    // 2. Exact HTTP error status preservation (400 / 401 / 403 / 429)
+    const err_cases = [_]struct {
+        status: u16,
+        body: []const u8,
+        kind: stripe.ApiErrorKind,
+    }{
+        .{ .status = 400, .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad\"}}", .kind = .invalid_request_error },
+        .{ .status = 401, .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"unauth\"}}", .kind = .authentication_error },
+        .{ .status = 403, .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"denied\"}}", .kind = .permission_error },
+        .{ .status = 429, .body = "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow\"}}", .kind = .rate_limit_error },
+    };
+    for (err_cases) |c| {
+        const script = [_]ScriptedAttempt{
+            .{ .response = .{ .status = c.status, .body = c.body } },
+        };
+        var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+        defer mock.deinit();
+
+        const client = try stripe.V1Client.init(.{
+            .secret_key = "rk_live_fixture123",
+            .mode = .live_mode,
+            .max_network_retries = 0,
+            .transport = mock.transport(),
+        });
+
+        var res = try client.createCheckoutSessionResult(allocator, io, req);
+        defer res.deinit(allocator);
+        try std.testing.expect(res == .api_error);
+        try std.testing.expectEqual(c.status, res.api_error.status);
+        try std.testing.expectEqual(c.kind, res.api_error.kind);
+    }
+
+    // 3. Timeout preserved in .connection_error
+    {
+        const script = [_]ScriptedAttempt{
+            .{ .connection_error = .{ .retryable = true, .timed_out = true, .message = "request timed out" } },
+        };
+        var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+        defer mock.deinit();
+
+        const client = try stripe.V1Client.init(.{
+            .secret_key = "rk_live_fixture123",
+            .mode = .live_mode,
+            .max_network_retries = 0,
+            .transport = mock.transport(),
+        });
+
+        var res = try client.createCheckoutSessionResult(allocator, io, req);
+        defer res.deinit(allocator);
+        try std.testing.expect(res == .connection_error);
+        try std.testing.expect(res.connection_error.timed_out);
+    }
+
+    // 4. Direct createCheckoutSession also forwards Endive fields seamlessly
+    {
+        const script = [_]ScriptedAttempt{
+            .{ .response = .{
+                .status = 200,
+                .body =
+                \\{"id":"cs_live_direct","url":"https://checkout.stripe.com/c/pay/cs_live_direct","livemode":true,"mode":"subscription","client_reference_id":"ord_pro_1","amount_total":4200,"currency":"usd"}
+                ,
+            } },
+        };
+        var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+        defer mock.deinit();
+
+        const session = try stripe.createCheckoutSession(allocator, io, .{
+            .secret_key = "rk_live_fixture123",
+            .mode = .live_mode,
+            .transport = mock.transport(),
+        }, req);
+        defer session.deinit(allocator);
+        try std.testing.expectEqualStrings("cs_live_direct", session.id);
+        try std.testing.expectEqualStrings("1800002100", testFormField(mock.recorded.items[0].body, "expires_at").?);
+    }
+}
+
+test "V1Client.get supports safe query strings, headers, retries, errors, and rejects unsafe paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Safe query strings with Authorization + Stripe-Version, no Idempotency-Key or Content-Type
+    {
+        const script = [_]ScriptedAttempt{
+            .{ .response = .{
+                .status = 200,
+                .request_id = "req_get_1",
+                .body = "{\"object\":\"list\",\"data\":[],\"has_more\":false}",
+            } },
+            .{ .response = .{
+                .status = 200,
+                .request_id = "req_get_2",
+                .body = "{\"object\":\"list\",\"data\":[{\"id\":\"in_1\"}],\"has_more\":false}",
+            } },
+        };
+        var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+        defer mock.deinit();
+
+        const client = try stripe.V1Client.init(.{
+            .secret_key = "rk_live_read123",
+            .mode = .live_mode,
+            .api_base_url = "https://api.stripe.com/v1",
+            .api_version = "2026-11-18.endive",
+            .max_network_retries = 0,
+            .transport = mock.transport(),
+        });
+
+        var sub_res = try client.get(allocator, io, "/subscriptions?created%5Blt%5D=1&limit=1");
+        defer sub_res.deinit(allocator);
+        try std.testing.expect(sub_res == .ok);
+        try std.testing.expectEqual(@as(u16, 200), sub_res.ok.status);
+        try std.testing.expectEqualStrings("req_get_1", sub_res.ok.request_id.?);
+        try std.testing.expectEqualStrings("list", sub_res.ok.value().object.get("object").?.string);
+
+        var inv_res = try client.get(
+            allocator,
+            io,
+            "/invoices?subscription=sub_1&status=paid&limit=24&created%5Bgte%5D=1700000000",
+        );
+        defer inv_res.deinit(allocator);
+        try std.testing.expect(inv_res == .ok);
+        try std.testing.expectEqualStrings("in_1", inv_res.ok.value().object.get("data").?.array.items[0].object.get("id").?.string);
+
+        try std.testing.expectEqual(@as(usize, 2), mock.recorded.items.len);
+        const rec0 = mock.recorded.items[0];
+        try std.testing.expectEqual(std.http.Method.GET, rec0.method);
+        try std.testing.expectEqualStrings("https://api.stripe.com/v1/subscriptions?created%5Blt%5D=1&limit=1", rec0.url);
+        try std.testing.expectEqualStrings("", rec0.body);
+        try std.testing.expectEqualStrings("Bearer rk_live_read123", rec0.authorization.?);
+        try std.testing.expectEqualStrings("2026-11-18.endive", rec0.stripe_version.?);
+        try std.testing.expect(rec0.idempotency_key == null);
+        try std.testing.expect(rec0.content_type == null);
+
+        const rec1 = mock.recorded.items[1];
+        try std.testing.expectEqual(std.http.Method.GET, rec1.method);
+        try std.testing.expectEqualStrings(
+            "https://api.stripe.com/v1/invoices?subscription=sub_1&status=paid&limit=24&created%5Bgte%5D=1700000000",
+            rec1.url,
+        );
+    }
+
+    // 2. api_version = null omits Stripe-Version header on GET
+    {
+        const script = [_]ScriptedAttempt{
+            .{ .response = .{ .status = 200, .body = "{\"id\":\"sub_1\"}" } },
+        };
+        var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+        defer mock.deinit();
+
+        const client = try stripe.V1Client.init(.{
+            .secret_key = "sk_test_noversion",
+            .api_version = null,
+            .transport = mock.transport(),
+        });
+        var res = try client.get(allocator, io, "/v1/subscriptions/sub_1");
+        defer res.deinit(allocator);
+        try std.testing.expect(res == .ok);
+        try std.testing.expect(mock.recorded.items[0].stripe_version == null);
+        try std.testing.expect(mock.recorded.items[0].idempotency_key == null);
+    }
+
+    // 3. GET preserves HTTP error status (400/401/403/429, including non-JSON error body) and connection timeouts
+    {
+        const script = [_]ScriptedAttempt{
+            .{ .response = .{ .status = 403, .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"forbidden\"}}" } },
+            .{ .response = .{ .status = 429, .body = "rate limited plain text" } },
+            .{ .connection_error = .{ .retryable = true, .timed_out = true, .message = "timeout" } },
+        };
+        var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+        defer mock.deinit();
+
+        const client = try stripe.V1Client.init(.{
+            .secret_key = "rk_live_err123",
+            .max_network_retries = 0,
+            .transport = mock.transport(),
+        });
+
+        var r403 = try client.get(allocator, io, "/v1/subscriptions?limit=1");
+        defer r403.deinit(allocator);
+        try std.testing.expect(r403 == .api_error);
+        try std.testing.expectEqual(@as(u16, 403), r403.api_error.status);
+        try std.testing.expectEqual(stripe.ApiErrorKind.permission_error, r403.api_error.kind);
+
+        var r429 = try client.get(allocator, io, "/v1/invoices?limit=1");
+        defer r429.deinit(allocator);
+        try std.testing.expect(r429 == .api_error);
+        try std.testing.expectEqual(@as(u16, 429), r429.api_error.status);
+        try std.testing.expectEqual(stripe.ApiErrorKind.invalid_response, r429.api_error.kind);
+
+        var r_to = try client.get(allocator, io, "/v1/invoices?limit=1");
+        defer r_to.deinit(allocator);
+        try std.testing.expect(r_to == .connection_error);
+        try std.testing.expect(r_to.connection_error.timed_out);
+    }
+
+    // 4. GET retries transient 503 using RetryConfig/RetryHooks
+    {
+        const script = [_]ScriptedAttempt{
+            .{ .response = .{ .status = 503, .body = "{\"error\":{\"type\":\"api_error\",\"message\":\"busy\"}}" } },
+            .{ .response = .{ .status = 200, .body = "{\"id\":\"sub_ok\"}" } },
+        };
+        var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+        defer mock.deinit();
+        var retry_state: DeterministicRetryState = .{
+            .allocator = allocator,
+            .random_values = &.{1.0},
+        };
+        defer retry_state.deinit();
+
+        const client = try stripe.V1Client.init(.{
+            .secret_key = "sk_test_getretry",
+            .max_network_retries = 1,
+            .transport = mock.transport(),
+            .retry_hooks = retry_state.hooks(),
+        });
+
+        var res = try client.get(allocator, io, "/v1/subscriptions/sub_ok");
+        defer res.deinit(allocator);
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqual(@as(usize, 2), mock.recorded.items.len);
+        try std.testing.expectEqual(@as(usize, 1), retry_state.sleeps.items.len);
+        try std.testing.expect(mock.recorded.items[0].idempotency_key == null);
+        try std.testing.expect(mock.recorded.items[1].idempotency_key == null);
+    }
+
+    // 5. Rejects malformed/unsafe paths before invoking transport
+    {
+        var mock: MockTransport = .{ .allocator = allocator, .script = &.{} };
+        defer mock.deinit();
+        const client = try stripe.V1Client.init(.{
+            .secret_key = "sk_test_badpaths",
+            .transport = mock.transport(),
+        });
+
+        const invalid_get_paths = [_][]const u8{
+            "",
+            "/",
+            "/?limit=1",
+            "subscriptions?limit=1",
+            "//evil.test/subscriptions",
+            "/v1//subscriptions",
+            "/subscriptions?",
+            "/subscriptions#frag",
+            "/subscriptions?limit=1#frag",
+            "/subscriptions?limit=1\r\nX-Inject: 1",
+            "/subscriptions\n",
+            "/subscriptions?limit=1 foo",
+            "/sub scriptions",
+            "/..",
+            "/../subscriptions",
+            "/v1/../subscriptions?limit=1",
+            "/v1/subscriptions/..",
+            "/v1/.",
+            "/v1/./subscriptions",
+            "/v1/%2e%2e/subscriptions",
+            "/v1/.%2E/subscriptions",
+            "/v1/%2e/subscriptions",
+            "/v1/subscriptions\\..\\secret",
+            "/v1/sub%2f..%2fsecret",
+            "/v1/sub%5C..%5Csecret",
+        };
+        for (invalid_get_paths) |bad| {
+            try std.testing.expectError(error.InvalidPath, client.get(allocator, io, bad));
+        }
+
+        // postForm continues rejecting query strings AND rejects path traversal
+        try std.testing.expectError(error.InvalidPath, client.postForm(allocator, io, "/v1/customers?limit=1", "", null));
+        try std.testing.expectError(error.InvalidPath, client.postForm(allocator, io, "/v1/../customers", "", null));
+        try std.testing.expectError(error.InvalidPath, client.postForm(allocator, io, "/v1/%2e%2e/customers", "", null));
+        try std.testing.expectEqual(@as(usize, 0), mock.recorded.items.len);
+    }
+}
+
+test "V1Client.get works end-to-end against loopback HTTP server with query string" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const LoopbackGetServer = struct {
+        fn serve(server_io: std.Io, listener: *std.Io.net.Server) !void {
+            const stream = try listener.accept(server_io);
+            defer stream.close(server_io);
+            var rb: [4096]u8 = undefined;
+            var wb: [4096]u8 = undefined;
+            var reader = stream.reader(server_io, &rb);
+            var writer = stream.writer(server_io, &wb);
+            var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+            var req = try http_server.receiveHead();
+
+            var saw_auth = false;
+            var saw_version = false;
+            var saw_idem = false;
+            var headers = req.iterateHeaders();
+            while (headers.next()) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "Authorization")) {
+                    saw_auth = std.mem.eql(u8, h.value, "Bearer sk_test_loopget");
+                } else if (std.ascii.eqlIgnoreCase(h.name, "Stripe-Version")) {
+                    saw_version = std.mem.eql(u8, h.value, stripe.default_api_version);
+                } else if (std.ascii.eqlIgnoreCase(h.name, "Idempotency-Key")) {
+                    saw_idem = true;
+                }
+            }
+
+            if (req.head.method != .GET or
+                !std.mem.eql(u8, req.head.target, "/v1/invoices?subscription=sub_1&status=paid&limit=24&created%5Bgte%5D=1700000000") or
+                !saw_auth or !saw_version or saw_idem)
+            {
+                try req.respond("{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad get\"}}", .{
+                    .status = .bad_request,
+                    .keep_alive = false,
+                });
+                return;
+            }
+            try req.respond("{\"object\":\"list\",\"data\":[{\"id\":\"in_loop_1\"}],\"has_more\":false}", .{
+                .status = .ok,
+                .keep_alive = false,
+                .extra_headers = &.{.{ .name = "Request-Id", .value = "req_loop_get" }},
+            });
+        }
+    };
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(base_url);
+
+    var peer = try io.concurrent(LoopbackGetServer.serve, .{ io, &listener });
+    defer _ = peer.cancel(io) catch {};
+
+    const client = try stripe.V1Client.init(.{
+        .secret_key = "sk_test_loopget",
+        .mode = .test_mode,
+        .api_base_url = base_url,
+        .max_network_retries = 0,
+    });
+
+    var res = try client.get(
+        allocator,
+        io,
+        "/v1/invoices?subscription=sub_1&status=paid&limit=24&created%5Bgte%5D=1700000000",
+    );
+    defer res.deinit(allocator);
+    try peer.await(io);
+
+    try std.testing.expect(res == .ok);
+    try std.testing.expectEqualStrings("req_loop_get", res.ok.request_id.?);
+    try std.testing.expectEqualStrings(
+        "in_loop_1",
+        res.ok.value().object.get("data").?.array.items[0].object.get("id").?.string,
+    );
+}
+
+test "parseCheckoutEvent extracts payment_intent and applies filter_metadata before strict validation" {
+    const allocator = std.testing.allocator;
+
+    // 1. Extracts payment_intent when present and matches filter_metadata
+    const paid_with_pi =
+        \\{"id":"evt_pi_1","livemode":true,"type":"checkout.session.completed","data":{"object":{"object":"checkout.session","id":"cs_live_123","livemode":true,"mode":"payment","status":"complete","payment_status":"paid","payment_intent":"pi_98765","currency":"usd","amount_total":1500,"client_reference_id":"ord_1","metadata":{"integration":"scope_oneoff","owner":"acct_1"}}}}
+    ;
+    {
+        const event = (try stripe.parseCheckoutEvent(allocator, paid_with_pi, .{
+            .expected_mode = .live_mode,
+            .filter_metadata = &.{
+                .{ .key = "integration", .value = "scope_oneoff" },
+                .{ .key = "owner", .value = "acct_1" },
+            },
+        })).?;
+        defer event.deinit(allocator);
+
+        try std.testing.expectEqualStrings("pi_98765", event.payment_intent.?);
+        try std.testing.expectEqualStrings("cs_live_123", event.session_id);
+        try std.testing.expect(event.isPaid());
+    }
+
+    // 2. Null or absent payment_intent yields null
+    const paid_null_pi =
+        \\{"id":"evt_pi_null","livemode":false,"type":"checkout.session.completed","data":{"object":{"object":"checkout.session","id":"cs_test_123","livemode":false,"mode":"subscription","status":"complete","payment_status":"paid","payment_intent":null,"metadata":{"integration":"scope_oneoff"}}}}
+    ;
+    {
+        const event = (try stripe.parseCheckoutEvent(allocator, paid_null_pi, .{
+            .expected_mode = .test_mode,
+        })).?;
+        defer event.deinit(allocator);
+        try std.testing.expect(event.payment_intent == null);
+    }
+
+    // 3. Non-string payment_intent fails strict validation
+    const bad_pi =
+        \\{"id":"evt_pi_bad","livemode":false,"type":"checkout.session.completed","data":{"object":{"object":"checkout.session","id":"cs_test_123","livemode":false,"mode":"payment","payment_intent":12345}}}
+    ;
+    try std.testing.expectError(
+        error.InvalidCheckoutEvent,
+        stripe.parseCheckoutEvent(allocator, bad_pi, .{}),
+    );
+
+    // 4. filter_metadata returns null BEFORE strict validation on minimal/unrelated checkout events
+    const minimal_other_integration =
+        \\{"id":"evt_other","livemode":true,"type":"checkout.session.completed","data":{"object":{"id":"cs_live_other","metadata":{"integration":"scope_other"}}}}
+    ;
+    try std.testing.expect((try stripe.parseCheckoutEvent(allocator, minimal_other_integration, .{
+        .expected_mode = .live_mode,
+        .filter_metadata = &.{.{ .key = "integration", .value = "scope_oneoff" }},
+    })) == null);
+
+    // Missing metadata or null metadata also returns null when filter_metadata is set
+    const missing_metadata =
+        \\{"id":"evt_nometa","livemode":true,"type":"checkout.session.completed","data":{"object":{"id":"cs_live_nometa"}}}
+    ;
+    try std.testing.expect((try stripe.parseCheckoutEvent(allocator, missing_metadata, .{
+        .expected_mode = .live_mode,
+        .filter_metadata = &.{.{ .key = "integration", .value = "scope_oneoff" }},
+    })) == null);
+
+    const null_metadata =
+        \\{"id":"evt_nullmeta","livemode":true,"type":"checkout.session.completed","data":{"object":{"id":"cs_live_nullmeta","metadata":null}}}
+    ;
+    try std.testing.expect((try stripe.parseCheckoutEvent(allocator, null_metadata, .{
+        .expected_mode = .live_mode,
+        .filter_metadata = &.{.{ .key = "integration", .value = "scope_oneoff" }},
+    })) == null);
+
+    // Partial match across multiple filter_metadata entries returns null
+    try std.testing.expect((try stripe.parseCheckoutEvent(allocator, paid_with_pi, .{
+        .expected_mode = .live_mode,
+        .filter_metadata = &.{
+            .{ .key = "integration", .value = "scope_oneoff" },
+            .{ .key = "owner", .value = "acct_other" },
+        },
+    })) == null);
+
+    // 5. Mode mismatch still errors even when filter_metadata is configured
+    try std.testing.expectError(error.ModeMismatch, stripe.parseCheckoutEvent(allocator, minimal_other_integration, .{
+        .expected_mode = .test_mode,
+        .filter_metadata = &.{.{ .key = "integration", .value = "scope_oneoff" }},
+    }));
+
+    // 6. When filter_metadata DOES match, strict validation still catches malformed objects
+    const matching_but_malformed =
+        \\{"id":"evt_bad_match","livemode":true,"type":"checkout.session.completed","data":{"object":{"id":"cs_live_bad","metadata":{"integration":"scope_oneoff"}}}}
+    ;
+    try std.testing.expectError(error.InvalidCheckoutEvent, stripe.parseCheckoutEvent(allocator, matching_but_malformed, .{
+        .expected_mode = .live_mode,
+        .filter_metadata = &.{.{ .key = "integration", .value = "scope_oneoff" }},
+    }));
+}
+
+test "v0.3.0 APIs handle OOM without leaks" {
+    const sample_event =
+        \\{"id":"evt_oom3","livemode":true,"type":"checkout.session.completed","data":{"object":{"object":"checkout.session","id":"cs_live_oom3","livemode":true,"mode":"payment","status":"complete","payment_status":"paid","payment_intent":"pi_oom3","client_reference_id":"ord_oom","currency":"usd","amount_total":500,"metadata":{"integration":"scope_oom","owner":"own_1"}}}}
+    ;
+    const sample_session =
+        \\{"id":"cs_live_oom3","url":"https://checkout.stripe.com/c/pay/cs_live_oom3","livemode":true,"mode":"subscription","status":"open","payment_status":"unpaid","client_reference_id":"ord_oom","amount_total":4200,"currency":"usd"}
+    ;
+
+    const Context = struct {
+        io: std.Io,
+        raw_event: []const u8,
+        raw_session: []const u8,
+
+        fn run(allocator: std.mem.Allocator, ctx: @This()) anyerror!void {
+            const req: stripe.CheckoutSessionRequest = .{
+                .mode = .subscription,
+                .success_url = "https://example.test/ok",
+                .cancel_url = "https://example.test/cancel",
+                .allowed_payment_method_types = &.{"card"},
+                .client_reference_id = "ord_oom",
+                .expires_at = 1800002100,
+                .metadata = &.{.{ .key = "integration", .value = "scope_oom" }},
+                .subscription_data = .{ .metadata = &.{.{ .key = "order", .value = "ord_oom" }} },
+                .line_items = &.{.{
+                    .quantity = 1,
+                    .price_data = .{
+                        .currency = "usd",
+                        .unit_amount = 4200,
+                        .product_name = "Plan",
+                        .recurring = .{ .interval = "month" },
+                    },
+                }},
+                .expected_amount_total = 4200,
+                .expected_currency = "usd",
+            };
+
+            const form_body = try stripe.encodeCheckoutSessionForm(allocator, req);
+            allocator.free(form_body);
+
+            const parsed_session = try stripe.parseCheckoutSessionResponse(
+                allocator,
+                ctx.raw_session,
+                stripe.CheckoutSessionValidationOptions.fromRequest(req, .live_mode, stripe.default_checkout_url_prefix),
+            );
+            parsed_session.deinit(allocator);
+
+            const event = (try stripe.parseCheckoutEvent(allocator, ctx.raw_event, .{
+                .expected_mode = .live_mode,
+                .filter_metadata = &.{.{ .key = "integration", .value = "scope_oom" }},
+            })).?;
+            defer event.deinit(allocator);
+            try std.testing.expectEqualStrings("pi_oom3", event.payment_intent.?);
+
+            const script = [_]ScriptedAttempt{
+                .{ .response = .{ .status = 200, .request_id = "req_get_oom", .body = "{\"object\":\"list\",\"data\":[]}" } },
+                .{ .response = .{ .status = 200, .request_id = "req_cs_oom", .body = ctx.raw_session } },
+                .{ .response = .{ .status = 403, .request_id = "req_cs_err", .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"no\"}}" } },
+            };
+            var mock: MockTransport = .{ .allocator = allocator, .script = &script };
+            defer mock.deinit();
+
+            const client = try stripe.V1Client.init(.{
+                .secret_key = "rk_live_oom123",
+                .mode = .live_mode,
+                .max_network_retries = 0,
+                .transport = mock.transport(),
+            });
+
+            var get_res = try client.get(allocator, ctx.io, "/v1/invoices?subscription=sub_1&limit=1");
+            defer get_res.deinit(allocator);
+            try std.testing.expect(get_res == .ok);
+
+            var cs_ok = try client.createCheckoutSessionResult(allocator, ctx.io, req);
+            defer cs_ok.deinit(allocator);
+            try std.testing.expect(cs_ok == .ok);
+
+            var cs_err = try client.createCheckoutSessionResult(allocator, ctx.io, req);
+            defer cs_err.deinit(allocator);
+            try std.testing.expect(cs_err == .api_error);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        Context.run,
+        .{Context{ .io = std.testing.io, .raw_event = sample_event, .raw_session = sample_session }},
+    );
+}
